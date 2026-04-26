@@ -1,0 +1,79 @@
+{
+  "source_demo_pkl": "examples/experiments/insert_the_stick/demo_data/insert_the_stick_2_demos_2026-04-22_14-52-49.pkl",
+  "num_episodes": 2,
+  "fps": 10.0,
+  "episodes": [
+    {
+      "episode_index": 0,
+      "length": 768,
+      "return": 1.0,
+      "success": true,
+      "camera_keys": [
+        "wrist_1",
+        "wrist_2"
+      ],
+      "top_level_keys": [
+        "observations",
+        "actions",
+        "next_observations",
+        "rewards",
+        "masks",
+        "dones",
+        "infos"
+      ],
+      "observation_keys": [
+        "state",
+        "wrist_1",
+        "wrist_2"
+      ],
+      "info_keys": [
+        "succeed",
+        "episode_success",
+        "episode_failure",
+        "time_limit_reached",
+        "time_limit_failure",
+        "keyboard_terminated",
+        "keyboard_terminated_failure",
+        "left",
+        "right",
+        "original_state_obs"
+      ]
+    },
+    {
+      "episode_index": 1,
+      "length": 574,
+      "return": 1.0,
+      "success": true,
+      "camera_keys": [
+        "wrist_1",
+        "wrist_2"
+      ],
+      "top_level_keys": [
+        "observations",
+        "actions",
+        "next_observations",
+        "rewards",
+        "masks",
+        "dones",
+        "infos"
+      ],
+      "observation_keys": [
+        "state",
+        "wrist_1",
+        "wrist_2"
+      ],
+      "info_keys": [
+        "succeed",
+        "episode_success",
+        "episode_failure",
+        "time_limit_reached",
+        "time_limit_failure",
+        "keyboard_terminated",
+        "keyboard_terminated_failure",
+        "left",
+        "right",
+        "original_state_obs"
+      ]
+    }
+  ]
+}

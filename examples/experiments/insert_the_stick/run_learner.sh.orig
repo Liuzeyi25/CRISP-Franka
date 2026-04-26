@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+TASK_ROOT="$REPO_ROOT/insert_the_stick"
+RUN_ID_FILE="$TASK_ROOT/.active_run_id"
+DEFAULT_PYTHON_BIN="/home/pine/miniconda3/envs/hil-serl-bofang/bin/python"
+if [[ -x "$DEFAULT_PYTHON_BIN" ]]; then
+    PYTHON_BIN="${PYTHON_BIN:-$DEFAULT_PYTHON_BIN}"
+else
+    PYTHON_BIN="${PYTHON_BIN:-python3}"
+fi
+
+# Load a per-user W&B env file when available so shared-host startup stays
+# one-command simple without mutating the shared account's global login state.
+# shellcheck disable=SC1091
+source "$REPO_ROOT/tools/load_personal_wandb_env.sh"
+
+mkdir -p \
+    "$TASK_ROOT/datasets/offline_demos" \
+    "$TASK_ROOT/online_rollouts" \
+    "$TASK_ROOT/checkpoints" \
+    "$TASK_ROOT/logs" \
+    "$TASK_ROOT/wandb"
+
+if [[ -z "${RUN_ID:-}" ]]; then
+    if [[ -s "$RUN_ID_FILE" ]]; then
+        RUN_ID="$(<"$RUN_ID_FILE")"
+    else
+        RUN_ID="$(date +%Y%m%d_%H%M%S)"
+    fi
+fi
+printf '%s\n' "$RUN_ID" > "$RUN_ID_FILE"
+
+if [[ -z "${DEMO_PATH:-}" ]]; then
+    DEMO_PATH="$(find "$TASK_ROOT/datasets/offline_demos" -maxdepth 1 -type f -name '*.pkl' | LC_ALL=C sort | tail -n 1 || true)"
+fi
+if [[ -z "${DEMO_PATH:-}" ]]; then
+    echo "No offline demo found under $TASK_ROOT/datasets/offline_demos. Set DEMO_PATH explicitly."
+    exit 1
+fi
+
+LOG_DIR="$TASK_ROOT/logs/$RUN_ID"
+WANDB_DIR="$TASK_ROOT/wandb/$RUN_ID"
+mkdir -p "$LOG_DIR" "$WANDB_DIR"
+
+cd "$SCRIPT_DIR"
+export XLA_PYTHON_CLIENT_PREALLOCATE=false
+export XLA_PYTHON_CLIENT_MEM_FRACTION=.3
+export WANDB_DIR
+"$PYTHON_BIN" ../../train_rlpd.py "$@" --exp_name=insert_the_stick --run_id="$RUN_ID" --demo_path="$DEMO_PATH" --learner 2>&1 | tee -a "$LOG_DIR/learner.log"

@@ -1,0 +1,7 @@
+{
+  "gripper_pose": "gripper_pose.npy",
+  "tcp_force": "tcp_force.npy",
+  "tcp_pose": "tcp_pose.npy",
+  "tcp_torque": "tcp_torque.npy",
+  "tcp_vel": "tcp_vel.npy"
+}

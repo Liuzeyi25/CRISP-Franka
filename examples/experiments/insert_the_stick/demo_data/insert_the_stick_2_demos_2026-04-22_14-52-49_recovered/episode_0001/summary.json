@@ -1,0 +1,36 @@
+{
+  "episode_index": 1,
+  "length": 574,
+  "return": 1.0,
+  "success": true,
+  "camera_keys": [
+    "wrist_1",
+    "wrist_2"
+  ],
+  "top_level_keys": [
+    "observations",
+    "actions",
+    "next_observations",
+    "rewards",
+    "masks",
+    "dones",
+    "infos"
+  ],
+  "observation_keys": [
+    "state",
+    "wrist_1",
+    "wrist_2"
+  ],
+  "info_keys": [
+    "succeed",
+    "episode_success",
+    "episode_failure",
+    "time_limit_reached",
+    "time_limit_failure",
+    "keyboard_terminated",
+    "keyboard_terminated_failure",
+    "left",
+    "right",
+    "original_state_obs"
+  ]
+}

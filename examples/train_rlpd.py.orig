@@ -1,0 +1,992 @@
+#!/usr/bin/env python3
+
+import copy
+import datetime
+import json
+import os
+import pickle as pkl
+import re
+import shutil
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import tqdm
+from absl import app, flags
+from flax.training import checkpoints
+from gymnasium.wrappers.record_episode_statistics import RecordEpisodeStatistics
+from natsort import natsorted
+
+from serl_launcher.agents.continuous.sac import SACAgent
+from serl_launcher.agents.continuous.sac_hybrid_single import SACAgentHybridSingleArm
+from serl_launcher.agents.continuous.sac_hybrid_dual import SACAgentHybridDualArm
+from serl_launcher.utils.timer_utils import Timer
+from serl_launcher.utils.train_utils import concat_batches
+
+from agentlace.trainer import TrainerServer, TrainerClient
+from agentlace.data.data_store import QueuedDataStore
+
+from serl_launcher.utils.launcher import (
+    make_sac_pixel_agent,
+    make_sac_pixel_agent_hybrid_single_arm,
+    make_sac_pixel_agent_hybrid_dual_arm,
+    make_trainer_config,
+    make_wandb_logger,
+)
+from serl_launcher.data.data_store import MemoryEfficientReplayBufferDataStore
+
+from grasp_penalty import DEFAULT_GRASP_PENALTY, ensure_grasp_penalty
+
+from experiments.mappings import CONFIG_MAPPING
+
+FLAGS = flags.FLAGS
+
+flags.DEFINE_string("exp_name", None, "Name of experiment corresponding to folder.")
+flags.DEFINE_integer("seed", 42, "Random seed.")
+flags.DEFINE_boolean("learner", False, "Whether this is a learner.")
+flags.DEFINE_boolean("actor", False, "Whether this is an actor.")
+flags.DEFINE_string("ip", "localhost", "IP address of the learner.")
+flags.DEFINE_multi_string("demo_path", None, "Path to the demo data.")
+flags.DEFINE_string(
+    "checkpoint_path",
+    None,
+    "Deprecated legacy run-id override. Prefer --run_id.",
+)
+flags.DEFINE_string(
+    "run_id",
+    None,
+    "Shared run identifier under <repo>/<task>/online_rollouts, checkpoints, logs, and wandb.",
+)
+flags.DEFINE_boolean("save_video", False, "Save video.")
+flags.DEFINE_float(
+    "inter_episode_pause_sec",
+    -1.0,
+    "Minimum wall-clock seconds from one episode ending to the next episode starting. "
+    "Negative values fall back to the experiment config.",
+)
+flags.DEFINE_boolean(
+    "debug", False, "Debug mode."
+)  # debug mode will disable wandb logging
+
+
+devices = jax.local_devices()
+num_devices = len(devices)
+sharding = jax.sharding.PositionalSharding(devices)
+
+STEP_TRANSITIONS_RE = re.compile(r"^transitions_step_(\d{7})\.pkl$")
+TIME_TRANSITIONS_RE = re.compile(r"^transitions_time_(\d{8})_(\d{4})\.pkl$")
+STEP_CHECKPOINT_RE = re.compile(r"^checkpoint_(\d{7})$")
+TIME_CHECKPOINT_RE = re.compile(r"^checkpoint_(\d{8})_(\d{4})$")
+SNAPSHOT_METADATA_KEY = "transition_metadata"
+
+config = None
+run_paths = None
+
+
+@dataclass(frozen=True)
+class RunPaths:
+    exp_name: str
+    run_id: str
+    run_date: str
+    task_root: Path
+    offline_demo_dir: Path
+    online_rollout_run_dir: Path
+    buffer_by_step_dir: Path
+    buffer_by_time_dir: Path
+    demo_buffer_by_step_dir: Path
+    demo_buffer_by_time_dir: Path
+    checkpoint_run_dir: Path
+    checkpoint_by_step_dir: Path
+    checkpoint_by_time_dir: Path
+    log_run_dir: Path
+    wandb_run_dir: Path
+
+
+def print_green(x):
+    return print("\033[92m {}\033[00m".format(x))
+
+
+def resolve_inter_episode_pause_sec(config) -> float:
+    if FLAGS.inter_episode_pause_sec >= 0.0:
+        return float(FLAGS.inter_episode_pause_sec)
+    return float(getattr(config, "inter_episode_pause_sec", 0.0))
+
+
+def sleep_until_next_episode_window(
+    episode_end_time: float,
+    inter_episode_pause_sec: float,
+    label: str,
+) -> None:
+    if inter_episode_pause_sec <= 0.0:
+        return
+
+    remaining = inter_episode_pause_sec - (time.time() - episode_end_time)
+    if remaining <= 0.0:
+        return
+
+    print(
+        f"Waiting {remaining:.2f}s before {label} "
+        f"(target inter-episode gap {inter_episode_pause_sec:.2f}s)."
+    )
+    time.sleep(remaining)
+
+
+def uses_learned_gripper() -> bool:
+    return config is not None and "learned-gripper" in getattr(config, "setup_mode", "")
+
+
+def grasp_penalty_value() -> float:
+    return float(getattr(config, "grasp_penalty_value", DEFAULT_GRASP_PENALTY))
+
+
+def resolve_run_id() -> str:
+    if FLAGS.run_id:
+        return FLAGS.run_id
+    if FLAGS.checkpoint_path:
+        legacy_name = Path(FLAGS.checkpoint_path).name
+        if legacy_name:
+            return legacy_name
+    return datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+
+
+def resolve_run_date_from_id(run_id: str) -> str:
+    match = re.match(r"^(\d{8})", run_id)
+    if match:
+        return match.group(1)
+    return datetime.datetime.now().strftime("%Y%m%d")
+
+
+def load_or_create_run_meta(log_run_dir: Path, exp_name: str, run_id: str) -> dict:
+    log_run_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = log_run_dir / "run_meta.json"
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            run_date = str(meta.get("run_date", "")).strip()
+            if re.fullmatch(r"\d{8}", run_date):
+                return meta
+        except Exception:
+            pass
+
+    meta = {
+        "exp_name": exp_name,
+        "run_id": run_id,
+        "run_date": resolve_run_date_from_id(run_id),
+        "created_at": datetime.datetime.now().strftime("%Y%m%d_%H%M%S"),
+    }
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    return meta
+
+
+def build_run_paths(exp_name: str, config, run_id: str) -> RunPaths:
+    task_root = config.task_root()
+    offline_demo_dir = config.offline_demo_root()
+    online_rollout_run_dir = config.online_rollouts_root() / run_id
+    checkpoint_run_dir = config.checkpoints_root() / run_id
+    log_run_dir = config.logs_root() / run_id
+    wandb_run_dir = config.wandb_root() / run_id
+    meta = load_or_create_run_meta(log_run_dir, exp_name, run_id)
+
+    resolved_paths = RunPaths(
+        exp_name=exp_name,
+        run_id=run_id,
+        run_date=meta["run_date"],
+        task_root=task_root,
+        offline_demo_dir=offline_demo_dir,
+        online_rollout_run_dir=online_rollout_run_dir,
+        buffer_by_step_dir=online_rollout_run_dir / "buffer" / "by_step",
+        buffer_by_time_dir=online_rollout_run_dir / "buffer" / "by_time",
+        demo_buffer_by_step_dir=online_rollout_run_dir / "demo_buffer" / "by_step",
+        demo_buffer_by_time_dir=online_rollout_run_dir / "demo_buffer" / "by_time",
+        checkpoint_run_dir=checkpoint_run_dir,
+        checkpoint_by_step_dir=checkpoint_run_dir / "by_step",
+        checkpoint_by_time_dir=checkpoint_run_dir / "by_time",
+        log_run_dir=log_run_dir,
+        wandb_run_dir=wandb_run_dir,
+    )
+    for directory in [
+        resolved_paths.task_root,
+        resolved_paths.offline_demo_dir,
+        resolved_paths.online_rollout_run_dir,
+        resolved_paths.buffer_by_step_dir,
+        resolved_paths.buffer_by_time_dir,
+        resolved_paths.demo_buffer_by_step_dir,
+        resolved_paths.demo_buffer_by_time_dir,
+        resolved_paths.checkpoint_run_dir,
+        resolved_paths.checkpoint_by_step_dir,
+        resolved_paths.checkpoint_by_time_dir,
+        resolved_paths.log_run_dir,
+        resolved_paths.wandb_run_dir,
+    ]:
+        directory.mkdir(parents=True, exist_ok=True)
+    return resolved_paths
+
+
+def list_artifacts(directory: Path, pattern: str) -> list[Path]:
+    if not directory.exists():
+        return []
+    return list(natsorted(list(directory.glob(pattern)), key=lambda path: path.name))
+
+
+def latest_artifact(directory: Path, pattern: str) -> Path | None:
+    artifacts = list_artifacts(directory, pattern)
+    return artifacts[-1] if artifacts else None
+
+
+def parse_step_transition(path: Path) -> int:
+    match = STEP_TRANSITIONS_RE.match(path.name)
+    return int(match.group(1)) if match else -1
+
+
+def parse_time_transition(path: Path) -> int:
+    match = TIME_TRANSITIONS_RE.match(path.name)
+    return int(match.group(2)) if match else 0
+
+
+def parse_step_checkpoint(path: Path) -> int:
+    match = STEP_CHECKPOINT_RE.match(path.name)
+    return int(match.group(1)) if match else -1
+
+
+def parse_time_checkpoint(path: Path) -> int:
+    match = TIME_CHECKPOINT_RE.match(path.name)
+    return int(match.group(2)) if match else 0
+
+
+def latest_transition_step(directory: Path) -> int:
+    latest_path = latest_artifact(directory, "transitions_step_*.pkl")
+    return parse_step_transition(latest_path) if latest_path is not None else -1
+
+
+def latest_time_transition_minutes(directory: Path) -> int:
+    latest_path = latest_artifact(directory, "transitions_time_*.pkl")
+    return parse_time_transition(latest_path) if latest_path is not None else 0
+
+
+def latest_checkpoint_step(directory: Path) -> int:
+    latest_path = latest_artifact(directory, "checkpoint_*")
+    return parse_step_checkpoint(latest_path) if latest_path is not None else -1
+
+
+def latest_time_checkpoint_minutes(directory: Path) -> int:
+    latest_path = latest_artifact(directory, "checkpoint_*")
+    return parse_time_checkpoint(latest_path) if latest_path is not None else 0
+
+
+def format_step_label(step: int) -> str:
+    return f"{step:07d}"
+
+
+def format_elapsed_minutes_label(elapsed_minutes: int) -> str:
+    return f"{elapsed_minutes:04d}"
+
+
+def current_elapsed_bucket_minutes(run_start_time: float, interval_minutes: int) -> int:
+    if interval_minutes <= 0:
+        return 0
+    elapsed_seconds = max(0.0, time.time() - run_start_time)
+    bucket_index = int(elapsed_seconds // (interval_minutes * 60))
+    return bucket_index * interval_minutes
+
+
+def build_replay_transition(
+    obs,
+    actions,
+    next_obs,
+    reward: float,
+    episode_terminal: bool,
+    info: dict,
+):
+    transition = dict(
+        observations=obs,
+        actions=actions,
+        next_observations=next_obs,
+        rewards=reward,
+        masks=1.0 - float(episode_terminal),
+        dones=bool(episode_terminal),
+    )
+    if uses_learned_gripper() or "grasp_penalty" in info:
+        transition["infos"] = info
+        ensure_grasp_penalty(transition, penalty=grasp_penalty_value())
+        transition.pop("infos", None)
+    return transition
+
+
+def build_transition_metadata(
+    *,
+    step: int,
+    episode_start_step: int,
+    step_in_episode: int,
+    terminated: bool,
+    truncated: bool,
+    episode_terminal: bool,
+    is_intervention: bool,
+) -> dict:
+    return {
+        "exp_name": run_paths.exp_name,
+        "run_id": run_paths.run_id,
+        "run_date": run_paths.run_date,
+        "transition_id": f"{run_paths.run_id}_step_{format_step_label(step)}",
+        "episode_id": (
+            f"{run_paths.run_id}_episode_{format_step_label(episode_start_step)}"
+        ),
+        "global_step": int(step),
+        "episode_start_step": int(episode_start_step),
+        "step_in_episode": int(step_in_episode),
+        "terminated": bool(terminated),
+        "truncated": bool(truncated),
+        "episode_terminal": bool(episode_terminal),
+        "is_intervention": bool(is_intervention),
+    }
+
+
+def build_snapshot_transition(transition: dict, metadata: dict) -> dict:
+    snapshot_transition = copy.deepcopy(transition)
+    snapshot_transition[SNAPSHOT_METADATA_KEY] = copy.deepcopy(metadata)
+    return snapshot_transition
+
+
+def to_replay_transition(transition: dict) -> dict:
+    normalized = dict(
+        observations=transition["observations"],
+        actions=transition["actions"],
+        next_observations=transition["next_observations"],
+        rewards=transition["rewards"],
+        dones=bool(transition["dones"]),
+    )
+    normalized["masks"] = float(transition.get("masks", 1.0 - float(normalized["dones"])))
+
+    metadata = transition.get(SNAPSHOT_METADATA_KEY)
+    if isinstance(metadata, dict) and "episode_terminal" in metadata:
+        normalized["dones"] = bool(metadata["episode_terminal"])
+        normalized["masks"] = 1.0 - float(normalized["dones"])
+
+    if uses_learned_gripper() or "grasp_penalty" in transition or (
+        isinstance(transition.get("infos"), dict)
+        and "grasp_penalty" in transition["infos"]
+    ):
+        normalized["grasp_penalty"] = ensure_grasp_penalty(
+            copy.deepcopy(transition), penalty=grasp_penalty_value()
+        )
+
+    return normalized
+
+
+def save_pickle(data, path: Path) -> bool:
+    if not data:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as f:
+        pkl.dump(data, f)
+    return True
+
+
+def remove_path(path: Path) -> None:
+    if path.is_dir():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def prune_named_artifacts(directory: Path, pattern: str, keep: int) -> None:
+    if keep <= 0:
+        return
+    artifacts = [path for path in list_artifacts(directory, pattern) if path.name.startswith("checkpoint_")]
+    for stale_path in artifacts[:-keep]:
+        remove_path(stale_path)
+
+
+def save_named_checkpoint(target, checkpoint_dir: Path, checkpoint_name: str, keep: int = 100) -> Path:
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir = checkpoint_dir / ".tmp_saves"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = Path(
+        checkpoints.save_checkpoint(
+            str(tmp_dir),
+            target,
+            step=int(time.time() * 1_000_000),
+            prefix="tmp_checkpoint_",
+            keep=1,
+            overwrite=True,
+        )
+    )
+    final_path = checkpoint_dir / checkpoint_name
+    if final_path.exists():
+        remove_path(final_path)
+    shutil.move(str(tmp_path), str(final_path))
+    prune_named_artifacts(checkpoint_dir, "checkpoint_*", keep=keep)
+    return final_path
+
+
+def restore_named_checkpoint(checkpoint_path: Path, target):
+    if not checkpoint_path.exists():
+        raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
+    try:
+        return checkpoints.restore_checkpoint(str(checkpoint_path), target)
+    except Exception:
+        step = checkpoint_path.name.removeprefix("checkpoint_")
+        return checkpoints.restore_checkpoint(str(checkpoint_path.parent), target, step=step)
+
+
+def save_rollout_snapshots(
+    transitions,
+    demo_transitions,
+    run_paths: RunPaths,
+    step_label: int | None = None,
+    time_label: int | None = None,
+) -> None:
+    if step_label is not None:
+        step_filename = f"transitions_step_{format_step_label(step_label)}.pkl"
+        save_pickle(transitions, run_paths.buffer_by_step_dir / step_filename)
+        save_pickle(demo_transitions, run_paths.demo_buffer_by_step_dir / step_filename)
+    if time_label is not None:
+        time_filename = (
+            f"transitions_time_{run_paths.run_date}_{format_elapsed_minutes_label(time_label)}.pkl"
+        )
+        save_pickle(transitions, run_paths.buffer_by_time_dir / time_filename)
+        save_pickle(demo_transitions, run_paths.demo_buffer_by_time_dir / time_filename)
+
+
+def save_checkpoint_snapshots(
+    agent_state,
+    run_paths: RunPaths,
+    step_label: int | None = None,
+    time_label: int | None = None,
+) -> None:
+    if step_label is not None:
+        save_named_checkpoint(
+            agent_state,
+            run_paths.checkpoint_by_step_dir,
+            checkpoint_name=f"checkpoint_{format_step_label(step_label)}",
+            keep=100,
+        )
+    if time_label is not None:
+        save_named_checkpoint(
+            agent_state,
+            run_paths.checkpoint_by_time_dir,
+            checkpoint_name=(
+                f"checkpoint_{run_paths.run_date}_{format_elapsed_minutes_label(time_label)}"
+            ),
+            keep=100,
+        )
+
+
+##############################################################################
+
+
+def actor(agent, data_store, intvn_data_store, env, sampling_rng):
+    """
+    This is the actor loop, which runs when "--actor" is set to True.
+    """
+    inter_episode_pause_sec = resolve_inter_episode_pause_sec(config)
+    print_green(f"actor inter_episode_pause_sec: {inter_episode_pause_sec:.2f}")
+
+    start_step = max(latest_transition_step(run_paths.buffer_by_step_dir) + 1, 0)
+    last_rollout_time_bucket = max(
+        latest_time_transition_minutes(run_paths.buffer_by_time_dir),
+        latest_time_transition_minutes(run_paths.demo_buffer_by_time_dir),
+    )
+    last_checkpoint_time_bucket = latest_time_checkpoint_minutes(run_paths.checkpoint_by_time_dir)
+    run_time_offset_minutes = max(last_rollout_time_bucket, last_checkpoint_time_bucket)
+    run_start_time = time.time() - run_time_offset_minutes * 60.0
+
+    datastore_dict = {
+        "actor_env": data_store,
+        "actor_env_intvn": intvn_data_store,
+    }
+
+    client = TrainerClient(
+        "actor_env",
+        FLAGS.ip,
+        make_trainer_config(),
+        data_stores=datastore_dict,
+        wait_for_server=True,
+        timeout_ms=3000,
+    )
+
+    def update_params(params):
+        nonlocal agent
+        agent = agent.replace(state=agent.state.replace(params=params))
+
+    client.recv_network_callback(update_params)
+
+    transitions = []
+    demo_transitions = []
+
+    obs, _ = env.reset()
+    timer = Timer()
+    running_return = 0.0
+    already_intervened = False
+    intervention_count = 0
+    intervention_steps = 0
+    last_completed_step = start_step - 1
+    episode_start_step = start_step
+
+    try:
+        pbar = tqdm.tqdm(range(start_step, config.max_steps), dynamic_ncols=True)
+        for step in pbar:
+            last_completed_step = step
+            timer.tick("total")
+
+            with timer.context("sample_actions"):
+                if step < config.random_steps:
+                    actions = env.action_space.sample()
+                else:
+                    sampling_rng, key = jax.random.split(sampling_rng)
+                    actions = agent.sample_actions(
+                        observations=jax.device_put(obs),
+                        seed=key,
+                        argmax=False,
+                    )
+                    actions = np.asarray(jax.device_get(actions))
+
+            with timer.context("step_env"):
+                next_obs, reward, done, truncated, info = env.step(actions)
+                terminated = bool(done)
+                truncated = bool(truncated)
+                episode_terminal = bool(terminated or truncated)
+                if "left" in info:
+                    info.pop("left")
+                if "right" in info:
+                    info.pop("right")
+
+                is_intervention = False
+                if "intervene_action" in info:
+                    actions = info.pop("intervene_action")
+                    intervention_steps += 1
+                    if not already_intervened:
+                        intervention_count += 1
+                    already_intervened = True
+                    is_intervention = True
+                else:
+                    already_intervened = False
+
+                running_return += reward
+                transition = build_replay_transition(
+                    obs=obs,
+                    actions=actions,
+                    next_obs=next_obs,
+                    reward=reward,
+                    episode_terminal=episode_terminal,
+                    info=info,
+                )
+                snapshot_transition = build_snapshot_transition(
+                    transition,
+                    build_transition_metadata(
+                        step=step,
+                        episode_start_step=episode_start_step,
+                        step_in_episode=step - episode_start_step,
+                        terminated=terminated,
+                        truncated=truncated,
+                        episode_terminal=episode_terminal,
+                        is_intervention=is_intervention,
+                    ),
+                )
+                data_store.insert(transition)
+                transitions.append(snapshot_transition)
+                if is_intervention:
+                    intvn_data_store.insert(transition)
+                    demo_transitions.append(copy.deepcopy(snapshot_transition))
+
+                obs = next_obs
+                if episode_terminal:
+                    episode_end_time = time.time()
+                    info["episode"]["intervention_count"] = intervention_count
+                    info["episode"]["intervention_steps"] = intervention_steps
+                    stats = {"environment": info}
+                    client.request("send-stats", stats)
+                    pbar.set_description(f"last return: {running_return}")
+                    running_return = 0.0
+                    intervention_count = 0
+                    intervention_steps = 0
+                    already_intervened = False
+                    client.update()
+                    obs, _ = env.reset()
+                    episode_start_step = step + 1
+                    sleep_until_next_episode_window(
+                        episode_end_time,
+                        inter_episode_pause_sec,
+                        label="next actor episode",
+                    )
+
+            step_flush_label = None
+            if (
+                step > 0
+                and config.online_rollout_save_interval_steps > 0
+                and step % config.online_rollout_save_interval_steps == 0
+            ):
+                step_flush_label = step
+
+            time_flush_label = None
+            if config.online_rollout_save_interval_minutes > 0:
+                current_bucket = current_elapsed_bucket_minutes(
+                    run_start_time, config.online_rollout_save_interval_minutes
+                )
+                if current_bucket > last_rollout_time_bucket:
+                    time_flush_label = current_bucket
+                    last_rollout_time_bucket = current_bucket
+
+            if (step_flush_label is not None or time_flush_label is not None) and (
+                transitions or demo_transitions
+            ):
+                save_rollout_snapshots(
+                    transitions,
+                    demo_transitions,
+                    run_paths,
+                    step_label=step_flush_label,
+                    time_label=time_flush_label,
+                )
+                transitions = []
+                demo_transitions = []
+
+            timer.tock("total")
+
+            if step % config.log_period == 0:
+                stats = {"timer": timer.get_average_times()}
+                client.request("send-stats", stats)
+    finally:
+        final_time_label = None
+        if config.online_rollout_save_interval_minutes > 0:
+            current_bucket = current_elapsed_bucket_minutes(
+                run_start_time, config.online_rollout_save_interval_minutes
+            )
+            if current_bucket > last_rollout_time_bucket:
+                final_time_label = current_bucket
+        if last_completed_step >= start_step and (transitions or demo_transitions):
+            save_rollout_snapshots(
+                transitions,
+                demo_transitions,
+                run_paths,
+                step_label=last_completed_step,
+                time_label=final_time_label,
+            )
+
+
+##############################################################################
+
+
+def learner(rng, agent, replay_buffer, demo_buffer, wandb_logger=None):
+    """
+    The learner loop, which runs when "--learner" is set to True.
+    """
+    latest_saved_step = latest_checkpoint_step(run_paths.checkpoint_by_step_dir)
+    start_step = latest_saved_step + 1 if latest_saved_step >= 0 else 0
+    step = start_step
+    last_completed_step = start_step - 1
+    last_checkpoint_step_saved = latest_saved_step
+    last_checkpoint_time_bucket = latest_time_checkpoint_minutes(run_paths.checkpoint_by_time_dir)
+    last_rollout_time_bucket = max(
+        latest_time_transition_minutes(run_paths.buffer_by_time_dir),
+        latest_time_transition_minutes(run_paths.demo_buffer_by_time_dir),
+    )
+    run_time_offset_minutes = max(last_checkpoint_time_bucket, last_rollout_time_bucket)
+    run_start_time = time.time() - run_time_offset_minutes * 60.0
+
+    def stats_callback(type: str, payload: dict) -> dict:
+        assert type == "send-stats", f"Invalid request type: {type}"
+        if wandb_logger is not None:
+            wandb_logger.log(payload, step=step)
+        return {}
+
+    server = TrainerServer(make_trainer_config(), request_callback=stats_callback)
+    server.register_data_store("actor_env", replay_buffer)
+    server.register_data_store("actor_env_intvn", demo_buffer)
+    server.start(threaded=True)
+
+    pbar = tqdm.tqdm(
+        total=config.training_starts,
+        initial=len(replay_buffer),
+        desc="Filling up replay buffer",
+        position=0,
+        leave=True,
+    )
+    while len(replay_buffer) < config.training_starts:
+        pbar.update(len(replay_buffer) - pbar.n)
+        time.sleep(1)
+    pbar.update(len(replay_buffer) - pbar.n)
+    pbar.close()
+
+    server.publish_network(agent.state.params)
+    print_green("sent initial network to actor")
+
+    replay_iterator = replay_buffer.get_iterator(
+        sample_args={
+            "batch_size": config.batch_size // 2,
+            "pack_obs_and_next_obs": True,
+        },
+        device=sharding.replicate(),
+    )
+    demo_iterator = demo_buffer.get_iterator(
+        sample_args={
+            "batch_size": config.batch_size // 2,
+            "pack_obs_and_next_obs": True,
+        },
+        device=sharding.replicate(),
+    )
+
+    timer = Timer()
+
+    if isinstance(agent, SACAgent):
+        train_critic_networks_to_update = frozenset({"critic"})
+        train_networks_to_update = frozenset({"critic", "actor", "temperature"})
+    else:
+        train_critic_networks_to_update = frozenset({"critic", "grasp_critic"})
+        train_networks_to_update = frozenset(
+            {"critic", "grasp_critic", "actor", "temperature"}
+        )
+
+    try:
+        for step in tqdm.tqdm(
+            range(start_step, config.max_steps), dynamic_ncols=True, desc="learner"
+        ):
+            last_completed_step = step
+            for critic_step in range(config.cta_ratio - 1):
+                with timer.context("sample_replay_buffer"):
+                    batch = next(replay_iterator)
+                    demo_batch = next(demo_iterator)
+                    batch = concat_batches(batch, demo_batch, axis=0)
+
+                with timer.context("train_critics"):
+                    agent, critics_info = agent.update(
+                        batch,
+                        networks_to_update=train_critic_networks_to_update,
+                    )
+
+            with timer.context("train"):
+                batch = next(replay_iterator)
+                demo_batch = next(demo_iterator)
+                batch = concat_batches(batch, demo_batch, axis=0)
+                agent, update_info = agent.update(
+                    batch,
+                    networks_to_update=train_networks_to_update,
+                )
+
+            if step > 0 and step % config.steps_per_update == 0:
+                agent = jax.block_until_ready(agent)
+                server.publish_network(agent.state.params)
+
+            if step % config.log_period == 0 and wandb_logger:
+                wandb_logger.log(update_info, step=step)
+                wandb_logger.log({"timer": timer.get_average_times()}, step=step)
+
+            step_checkpoint_label = None
+            if (
+                step > 0
+                and config.checkpoint_save_interval_steps > 0
+                and step % config.checkpoint_save_interval_steps == 0
+            ):
+                step_checkpoint_label = step
+
+            time_checkpoint_label = None
+            if config.checkpoint_save_interval_minutes > 0:
+                current_bucket = current_elapsed_bucket_minutes(
+                    run_start_time, config.checkpoint_save_interval_minutes
+                )
+                if current_bucket > last_checkpoint_time_bucket:
+                    time_checkpoint_label = current_bucket
+                    last_checkpoint_time_bucket = current_bucket
+
+            if step_checkpoint_label is not None or time_checkpoint_label is not None:
+                save_checkpoint_snapshots(
+                    agent.state,
+                    run_paths,
+                    step_label=step_checkpoint_label,
+                    time_label=time_checkpoint_label,
+                )
+                if step_checkpoint_label is not None:
+                    last_checkpoint_step_saved = step_checkpoint_label
+    finally:
+        final_time_label = None
+        if config.checkpoint_save_interval_minutes > 0:
+            current_bucket = current_elapsed_bucket_minutes(
+                run_start_time, config.checkpoint_save_interval_minutes
+            )
+            if current_bucket > last_checkpoint_time_bucket:
+                final_time_label = current_bucket
+
+        final_step_label = None
+        if last_completed_step >= start_step and last_completed_step != last_checkpoint_step_saved:
+            final_step_label = last_completed_step
+
+        if final_step_label is not None or final_time_label is not None:
+            save_checkpoint_snapshots(
+                agent.state,
+                run_paths,
+                step_label=final_step_label,
+                time_label=final_time_label,
+            )
+
+
+##############################################################################
+
+
+def main(_):
+    global config, run_paths
+    assert FLAGS.exp_name in CONFIG_MAPPING, "Experiment folder not found."
+    config = CONFIG_MAPPING[FLAGS.exp_name]()
+    run_paths = build_run_paths(FLAGS.exp_name, config, resolve_run_id())
+    resolved_pause = resolve_inter_episode_pause_sec(config)
+    print_green(f"resolved inter_episode_pause_sec: {resolved_pause:.2f}")
+    print_green(f"run_id: {run_paths.run_id}")
+    print_green(f"task_root: {run_paths.task_root}")
+    print_green(f"offline_demo_dir: {run_paths.offline_demo_dir}")
+    print_green(f"online_rollout_dir: {run_paths.online_rollout_run_dir}")
+    print_green(f"checkpoint_dir: {run_paths.checkpoint_run_dir}")
+    print_green(f"log_dir: {run_paths.log_run_dir}")
+    print_green(f"wandb_dir: {run_paths.wandb_run_dir}")
+
+    assert config.batch_size % num_devices == 0
+    rng = jax.random.PRNGKey(FLAGS.seed)
+    rng, sampling_rng = jax.random.split(rng)
+
+    env = config.get_environment(
+        fake_env=FLAGS.learner,
+        save_video=FLAGS.save_video,
+        classifier=config.uses_classifier_reward(),
+    )
+    env = RecordEpisodeStatistics(env)
+
+    rng, sampling_rng = jax.random.split(rng)
+
+    if (
+        config.setup_mode == "single-arm-fixed-gripper"
+        or config.setup_mode == "dual-arm-fixed-gripper"
+    ):
+        agent: SACAgent = make_sac_pixel_agent(
+            seed=FLAGS.seed,
+            sample_obs=env.observation_space.sample(),
+            sample_action=env.action_space.sample(),
+            image_keys=config.image_keys,
+            encoder_type=config.encoder_type,
+            discount=config.discount,
+        )
+        include_grasp_penalty = False
+    elif config.setup_mode == "single-arm-learned-gripper":
+        agent: SACAgentHybridSingleArm = make_sac_pixel_agent_hybrid_single_arm(
+            seed=FLAGS.seed,
+            sample_obs=env.observation_space.sample(),
+            sample_action=env.action_space.sample(),
+            image_keys=config.image_keys,
+            encoder_type=config.encoder_type,
+            discount=config.discount,
+        )
+        include_grasp_penalty = True
+    elif config.setup_mode == "dual-arm-learned-gripper":
+        agent: SACAgentHybridDualArm = make_sac_pixel_agent_hybrid_dual_arm(
+            seed=FLAGS.seed,
+            sample_obs=env.observation_space.sample(),
+            sample_action=env.action_space.sample(),
+            image_keys=config.image_keys,
+            encoder_type=config.encoder_type,
+            discount=config.discount,
+        )
+        include_grasp_penalty = True
+    else:
+        raise NotImplementedError(f"Unknown setup mode: {config.setup_mode}")
+
+    agent = jax.device_put(jax.tree.map(jnp.array, agent), sharding.replicate())
+
+    latest_step_checkpoint = latest_artifact(run_paths.checkpoint_by_step_dir, "checkpoint_*")
+    if latest_step_checkpoint is not None:
+        ckpt = restore_named_checkpoint(latest_step_checkpoint, agent.state)
+        agent = agent.replace(state=ckpt)
+        resumed_step = parse_step_checkpoint(latest_step_checkpoint)
+        if resumed_step >= 0:
+            print_green(f"Loaded previous checkpoint at step {resumed_step}.")
+
+    def create_replay_buffer_and_wandb_logger():
+        replay_buffer = MemoryEfficientReplayBufferDataStore(
+            env.observation_space,
+            env.action_space,
+            capacity=config.replay_buffer_capacity,
+            image_keys=config.image_keys,
+            include_grasp_penalty=include_grasp_penalty,
+        )
+        wandb_logger = make_wandb_logger(
+            project="hil-serl",
+            description=f"{FLAGS.exp_name}_{run_paths.run_id}",
+            debug=FLAGS.debug,
+            wandb_output_dir=str(run_paths.wandb_run_dir),
+        )
+        return replay_buffer, wandb_logger
+
+    try:
+        if FLAGS.learner:
+            sampling_rng = jax.device_put(sampling_rng, device=sharding.replicate())
+            replay_buffer, wandb_logger = create_replay_buffer_and_wandb_logger()
+            demo_buffer = MemoryEfficientReplayBufferDataStore(
+                env.observation_space,
+                env.action_space,
+                capacity=config.replay_buffer_capacity,
+                image_keys=config.image_keys,
+                include_grasp_penalty=include_grasp_penalty,
+            )
+
+            assert FLAGS.demo_path is not None
+            for path in FLAGS.demo_path:
+                with open(path, "rb") as f:
+                    transitions = pkl.load(f)
+                    for transition in transitions:
+                        demo_buffer.insert(to_replay_transition(transition))
+            print_green(f"demo buffer size: {len(demo_buffer)}")
+            print_green(f"online buffer size: {len(replay_buffer)}")
+
+            for file in list_artifacts(run_paths.buffer_by_step_dir, "transitions_step_*.pkl"):
+                with file.open("rb") as f:
+                    transitions = pkl.load(f)
+                    for transition in transitions:
+                        replay_buffer.insert(to_replay_transition(transition))
+            if len(replay_buffer) > 0:
+                print_green(
+                    f"Loaded previous buffer data. Replay buffer size: {len(replay_buffer)}"
+                )
+
+            for file in list_artifacts(
+                run_paths.demo_buffer_by_step_dir, "transitions_step_*.pkl"
+            ):
+                with file.open("rb") as f:
+                    transitions = pkl.load(f)
+                    for transition in transitions:
+                        demo_buffer.insert(to_replay_transition(transition))
+            if len(demo_buffer) > 0:
+                print_green(
+                    f"Loaded previous demo buffer data. Demo buffer size: {len(demo_buffer)}"
+                )
+
+            print_green("starting learner loop")
+            learner(
+                sampling_rng,
+                agent,
+                replay_buffer,
+                demo_buffer=demo_buffer,
+                wandb_logger=wandb_logger,
+            )
+
+        elif FLAGS.actor:
+            sampling_rng = jax.device_put(sampling_rng, sharding.replicate())
+            data_store = QueuedDataStore(50000)
+            intvn_data_store = QueuedDataStore(50000)
+
+            print_green("starting actor loop")
+            actor(
+                agent,
+                data_store,
+                intvn_data_store,
+                env,
+                sampling_rng,
+            )
+
+        else:
+            raise NotImplementedError("Must be either a learner or an actor")
+    finally:
+        try:
+            env.close()
+        except Exception as exc:
+            print(f"Warning: failed to close environment cleanly ({exc}).")
+
+
+if __name__ == "__main__":
+    app.run(main)
